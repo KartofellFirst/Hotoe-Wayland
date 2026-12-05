@@ -1,19 +1,26 @@
-
 # Hotoe-Wayland 
 
 > *「ホ ト エ」.*  
-> &nbsp; Built with GTk4 powered by GTK4_layer_Shell protocol  
+> &nbsp; Built with Qt6 (PySide6 + QtWebEngine) on the wlr-layer-shell protocol  
 > &nbsp; [Main repo](https://github.com/KartofellFirst/Hotoe)
 
 **Requirements**
 ---
 > [!NOTE]
-> Despite the fact Windows and MacOS provide native tools to access webview, most Linux distros refuse to ship it by default. <br>
-> Check if these are installed on your computer OR use [our CLI](https://github.com/KartofellFirst/Hotoe/releases) to do it for you
+> Install these with your package manager. Do not install PySide6 with pip.
 
-+ `Gtk4LayerShell`
-+ `Gtk (4.0)`
-+ `WebKit (6.0)`
++ `PySide6`
++ `Qt6 WebEngine`
++ `layer-shell-qt`
++ `pyzmq`
+
+Arch: `sudo pacman -S pyside6 qt6-webengine layer-shell-qt python-pyzmq`
+
+Fedora: `sudo dnf install layer-shell-qt python3-pyside6 qt6-qtwebengine python3-zmq`
+
+Debian: `sudo apt install layer-shell-qt python3-pyside6.qtcore python3-pyside6.qtgui python3-pyside6.qtwidgets python3-pyside6.qtwebenginecore python3-pyside6.qtwebenginewidgets python3-zmq`
+
+A compositor with wlr-layer-shell is required (GNOME does not have it).
 
 **How it works**
 ---
@@ -51,7 +58,7 @@ step-by-step engine logic:
 2. Load hotoe-execute.html into this webview<br>
 2.1 If `debug: false` is in manifest.json -> restrict access to webview devtools<br><br>
 3. Setup local IPC at `ipc://hotoe-bus.ipc`. Register yourself as a subscriber and publisher: <br>
-3.1. Forward any IPC message to JS through <br>`evaluate_javascript("window.dispatchEvent(new CustomEvent('busMessage', data)")))`<br>
+3.1. Forward any IPC message to JS through <br>`runJavaScript("window.dispatchEvent(new CustomEvent('busMessage', ...))")`<br>
 3.2. Forward any JS message to IPC if it's not "fxAPICall" marked<br><br>
 4. Setup fxAPICalls handler in messages listener from JS. Handle them. <br>Some API calls wait for Promise –– some don't. <br>
 
