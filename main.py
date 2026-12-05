@@ -1,535 +1,371 @@
-from ctypes import CDLL, util
-CDLL(util.find_library("gtk4-layer-shell"))
-
-import gi
-import sys
-import os
-import cairo
-import zmq
-import json
-import threading
-import time
 import base64
+import fcntl
+import json
+import math
 import mimetypes
-import subprocess
+import os
 import signal
-import math 
-gi.require_version('Gtk', '4.0')
-gi.require_version('Gtk4LayerShell', '1.0')
-gi.require_version('WebKit', '6.0')
-from gi.repository import Gtk, Gio, Gdk, Gtk4LayerShell, WebKit, GLib
+import socket
+import subprocess
+import sys
+import threading
+from pathlib import Path
 
+import zmq
+from PySide6.QtCore import QFile, QIODevice, QObject, QSocketNotifier, QStandardPaths, QUrl, Signal, Slot
+from PySide6.QtGui import QDesktopServices, QGuiApplication, QRegion
+from PySide6.QtQml import QQmlApplicationEngine
+from PySide6.QtQuick import QQuickWindow
+from PySide6.QtWebChannel import QWebChannel
+from PySide6.QtWebEngineQuick import QtWebEngineQuick
 
+HERE = Path(__file__).resolve().parent
 BUS_ADDR = "ipc://hotoe-bus.ipc"
-APP_ID = "com.github.random-app" 
-DEBUG_TOOLS = False
-with open("manifest.json", 'r') as f: 
-    d = json.load(f)
-    APP_ID = d.get("id", "com.github.random-app")
-    DEBUG_TOOLS = d.get("debug", False)
-from style import load_css
+
+NOTHING = QRegion(-1, -1, 1, 1)
+
+SHIM = """
+(() => {
+  const queue = [];
+  let bridge = null;
+  window.webkit = window.webkit || {};
+  window.webkit.messageHandlers = { busMessage: {
+    postMessage(msg) {
+      msg = String(msg);
+      bridge ? bridge.post(msg) : queue.push(msg);
+    }
+  }};
+  new QWebChannel(qt.webChannelTransport, channel => {
+    bridge = channel.objects.bridge;
+    queue.splice(0).forEach(m => bridge.post(m));
+  });
+})();
+"""
 
 
-class HotoeEngine(Gtk.Application):
+def shim_source():
+    f = QFile(":/qtwebchannel/qwebchannel.js")
+    if not f.open(QIODevice.OpenModeFlag.ReadOnly):
+        sys.exit("qwebchannel.js not found in Qt resources")
+    return bytes(f.readAll()).decode("utf-8") + "\n" + SHIM
+
+
+class Engine(QObject):
+    script = Signal(str)
+
     def __init__(self):
-        super().__init__(
-            application_id=APP_ID,
-            flags=Gio.ApplicationFlags.FLAGS_NONE
-        )
-        
-        self.input_regions = [[0, 0, 0, 0]]
-        self.system_input_regions = [[0, 0, 0, 0]]
-        self.running = True
-        self.setup_message_bus()
-        
-    def setup_message_bus(self):
-        context = zmq.Context()
+        super().__init__()
+        self.window = None
         self.pub_lock = threading.Lock()
-        
-        # local
-        self.pub_socket = context.socket(zmq.PUB)
+        self.storage_lock = threading.RLock()
+
+    # ===== fx API =====
+
+    #> bus setup <#
+    def setup_message_bus(self):
+        self.context = ctx = zmq.Context()
+        self.pub_socket = ctx.socket(zmq.PUB)
         self.pub_socket.bind(BUS_ADDR)
-        self.sub_socket = context.socket(zmq.SUB)
+        self.sub_socket = ctx.socket(zmq.SUB)
         self.sub_socket.connect(BUS_ADDR)
         self.sub_socket.setsockopt_string(zmq.SUBSCRIBE, "")
-
-        # public
-        self.xpub = context.socket(zmq.XPUB)
+        self.xpub = ctx.socket(zmq.XPUB)
         self.xpub.bind("ipc://sub.ipc")
-        self.xsub = context.socket(zmq.XSUB)
+        self.xsub = ctx.socket(zmq.XSUB)
         self.xsub.bind("ipc://pub.ipc")
         self.xsub.send(b"\x01")
-
-        def bridge(): 
-            while True: 
-                msg = self.xsub.recv()
-                with self.pub_lock: self.pub_socket.send(msg)
-
-        threading.Thread(target=bridge, daemon=True).start()
-        threading.Thread(target=self.message_listener, daemon=True).start()
-        
+        threading.Thread(target=self._forward, daemon=True).start()
+        threading.Thread(target=self._listen, daemon=True).start()
         print("Local message buses running on ipc://pub.ipc and ipc://sub.ipc")
-        print("starting", end="")
-        for i in range(0, 8):
-            print(".", end="", flush=True)
-            time.sleep(0.02)
-        print('DONE (¬_¬")')
 
-    def do_startup(self):
-        Gtk.Application.do_startup(self)
-        load_css()
-        
-    def EnhansedWebview(self):
-        w = WebKit.WebView()
-        w.set_background_color(Gdk.RGBA(0.0, 0.0, 0.0, 0.01))
-        w.connect("load-changed", self.webview_page_status)
-        w.connect("decide-policy", self.on_decide_policy)
-        self.initial_uri = f"file://{os.path.abspath('execute/hotoe-execute.html')}"
-        w.load_uri(self.initial_uri)
-        
-        
-        if DEBUG_TOOLS:
-            settings = w.get_settings()
-            settings.set_enable_developer_extras(True)
-            inspector = w.get_inspector()
-            inspector.connect("attach", self.on_inspector_attach)
-            inspector.connect("detach", self.on_inspector_detach)
-            inspector.connect("closed", self.on_inspector_detach)
-        
-        content_manager = w.get_user_content_manager()
-        content_manager.register_script_message_handler("busMessage")
-        content_manager.connect("script-message-received::busMessage", self.on_webview_message)
-        
-        return w
-    
-        
-    def on_inspector_attach(self, inspector):
-        self.system_input_regions = [[0, 0, self.monitor_w, self.monitor_h]]
-        GLib.idle_add(self.update_input_region)
-        return False  # important
+    def _forward(self):
+        while True:
+            msg = self.xsub.recv()
+            with self.pub_lock:
+                self.pub_socket.send(msg)
 
-    def on_inspector_detach(self, inspector):
-        self.system_input_regions = [[0, 0, 0, 0]]
-        GLib.idle_add(self.update_input_region)
-        return False
-    
-    def on_decide_policy(self, webview, decision, decision_type):
-        """forbid the dummy developer from redirecting the user from the app to an external website"""
-        if decision_type != WebKit.PolicyDecisionType.NAVIGATION_ACTION:
-            return False 
-        uri = decision.get_navigation_action().get_request().get_uri()
-
-        if uri == self.initial_uri:
-            decision.use() 
-        else:
-            decision.ignore()
-            print(f"[blocked navigation] {uri}. Use iframe or fx.openExternal().\nAnd read the fucking docs, who have I been writing them for? it's like 10 minutes file'")
-
-        return True
-
-    def do_activate(self):
-        
-        self.window = Gtk.Window()
-        self.window.set_application(self)
-
-        Gtk4LayerShell.init_for_window(self.window)
-        Gtk4LayerShell.set_namespace(self.window, "waydland-island")
-        Gtk4LayerShell.set_layer(self.window, Gtk4LayerShell.Layer.OVERLAY)
-        Gtk4LayerShell.set_keyboard_mode(self.window, Gtk4LayerShell.KeyboardMode.ON_DEMAND)
-
-        self.ewa_main = self.EnhansedWebview()
-        self.ewa_main.set_focusable(True)
-        self.ewa_main.set_can_focus(True)
-        
-        motion_controller = Gtk.EventControllerMotion.new()
-        motion_controller.connect("enter", self.on_mouse_enter)
-        motion_controller.connect("leave", self.on_mouse_leave)
-        motion_controller.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
-        self.ewa_main.add_controller(motion_controller)
-        
-        self.main = Gtk.Box()
-        self.main.set_name("main-container")
-        self.ewa_main.set_halign(Gtk.Align.START)
-        self.ewa_main.set_valign(Gtk.Align.START)
-        self.ewa_main.set_can_focus(True)
-        self.ewa_main.connect("load-changed", self.on_webview_load_changed)
-        self.main.append(self.ewa_main)
-
-        self.ewa_main.add_tick_callback(self.on_animation_frame)
-
-        self.window.set_child(self.main)
-        display = Gdk.Display.get_default()
-        monitors = display.get_monitors()
-
-        if monitors.get_n_items() > 0:
-            primary_monitor = monitors.get_item(0)
-            geometry = primary_monitor.get_geometry()
-            self.monitor_w = geometry.width
-            self.monitor_h = geometry.height
-        else:
-            self.monitor_w = 1920
-            self.monitor_h = 1080
-
-        self.window.set_default_size(self.monitor_w, self.monitor_h)
-        self.window.set_resizable(False)
-        self.ewa_main.set_size_request(self.monitor_w, self.monitor_h)
-
-        self.window.connect("map", self.on_window_mapped)
-        self.window.present()
-        
-        self.ewa_main.grab_focus()
-        
-    def webview_page_status(self, webview, load_event): # STARTED -> COMMITED -> FINISHED   
-        if load_event == WebKit.LoadEvent.FINISHED:
-            self.update_regions_using_html()
-            
-    def on_webview_load_changed(self, webview, event):
-        if event == WebKit.LoadEvent.FINISHED:
-            GLib.idle_add(self.update_regions_using_html)
-                
-    def on_animation_frame(self, widget, frame_clock):
-        widget.queue_draw()
-        return True
-    
-    def on_window_mapped(self, window):
-        surface = window.get_surface()
-        self.ewa_main.grab_focus()
-    
-    def on_mouse_enter(self, controller, x, y):
-        Gtk4LayerShell.set_keyboard_mode(self.window, Gtk4LayerShell.KeyboardMode.ON_DEMAND)
-        self.ewa_main.grab_focus()
-        self.call_event_js("focusEvent", "true")
-
-    def on_mouse_leave(self, controller):
-        self.call_event_js("focusEvent", "false")
-        Gtk4LayerShell.set_keyboard_mode(self.window, Gtk4LayerShell.KeyboardMode.NONE)
-
-    def update_input_region(self):
-        surface = self.window.get_surface()
-        if not surface:
-            return
-
-        all_regions = self.input_regions + self.system_input_regions
-        if not all_regions:
-            surface.set_input_region(cairo.Region())
-            return
-
-        first = all_regions[0]
-        combined = cairo.Region(cairo.RectangleInt(first[0], first[1], first[2], first[3]))
-        for region in all_regions[1:]:
-            rect_region = cairo.Region(cairo.RectangleInt(region[0], region[1], region[2], region[3]))
-            combined.union(rect_region)
-
-        surface.set_input_region(combined)
-            
-    def message_listener(self):
-        while self.running:
+    def _listen(self):
+        while True:
             try:
-                message = self.sub_socket.recv_string(flags=zmq.NOBLOCK)
+                message = self.sub_socket.recv_string()
                 data = json.loads(message)
-                
                 print(f"[BUS RECEIVED] {data}")
                 self.xpub.send_string(message)
-                
-                GLib.idle_add(self.call_event_js, "busMessage", data)
-            except zmq.Again:
-                time.sleep(0.01)
+                self.call_event_js("busMessage", data)
             except Exception as e:
                 print(f"Message listener error: {e}")
 
-    def publish(self, data):
-        try: 
-            with self.pub_lock: self.pub_socket.send_string(json.dumps(data))
-        except Exception as e:
-            print(f"Bus publish error: {e}")
-            
-    def close_application(self):
-        self.running = False  
-        try:
-            self.pub_socket.close(0)
-            self.sub_socket.close(0)
-        except Exception as e:
-            print(f"Socket cleanup error: {e}")
-        if self.window:
-            self.window.close()
-        self.quit() 
-        
-    def _handle_read_file(self, call_id, file_path):
-        if not file_path or not os.path.exists(file_path):
-            self.resolve_js_promise(call_id, error=f"File not found: {file_path}")
-            return
-
-        try:
-            mime_type, _ = mimetypes.guess_type(file_path)
-            is_text = mime_type and (mime_type.startswith("text/") or mime_type in ["application/json", "application/javascript"])
-
-            if is_text:
-                with open(file_path, "r", encoding="utf-8") as f:
-                    content = f.read()
-                self.resolve_js_promise(call_id, result={
-                    "type": "text",
-                    "mime": mime_type or "text/plain",
-                    "content": content
-                })
-            else:
-                # images, pdfs, audio, etc -> Base64
-                with open(file_path, "rb") as f:
-                    encoded = base64.b64encode(f.read()).decode('utf-8')
-                
-                mime = mime_type or "application/octet-stream"
-                # form a data URI so images can easily be rendered via <img src="...">
-                data_uri = f"data:{mime};base64,{encoded}"
-
-                self.resolve_js_promise(call_id, result={
-                    "type": "binary",
-                    "mime": mime,
-                    "encoded": encoded,
-                    "content": data_uri
-                })
-
-        except Exception as e:
-            self.resolve_js_promise(call_id, error=str(e))
-    
-    def _handle_write_file(self, call_id, file_path, content, is_base64):
-        try:
-            os.makedirs(os.path.dirname(file_path), exist_ok=True)
-            
-            if is_base64:
-                binary_data = base64.b64decode(content)
-                with open(file_path, "wb") as f:
-                    f.write(binary_data)
-            else:
-                with open(file_path, "w", encoding="utf-8") as f:
-                    f.write(content)
-                    
-            self.resolve_js_promise(call_id, result={"success": True, "path": file_path})
-        except Exception as e:
-            self.resolve_js_promise(call_id, error=str(e))
-
-    def _handle_remove_file(self, call_id, file_path):
-        try:
-            if os.path.exists(file_path):
-                os.remove(file_path)
-                self.resolve_js_promise(call_id, result={"success": True})
-            else:
-                self.resolve_js_promise(call_id, error="File does not exist")
-        except Exception as e:
-            self.resolve_js_promise(call_id, error=str(e))
-
-    def _handle_scan_directory(self, call_id, dir_path):
-        try:
-            if not os.path.isdir(dir_path):
-                self.resolve_js_promise(call_id, error=f"Directory not found: {dir_path}")
-                return
-
-            items = []
-            with os.scandir(dir_path) as entries:
-                for entry in entries:
-                    items.append({
-                        "name": entry.name,
-                        "path": entry.path,
-                        "isDir": entry.is_dir(),
-                        "size": entry.stat().st_size if entry.is_file() else 0
-                    })
-
-            self.resolve_js_promise(call_id, result={"directory": dir_path, "items": items})
-        except Exception as e:
-            self.resolve_js_promise(call_id, error=str(e))
-    
-    def _exec_thread(self, call_id, payload):
-        cmd = payload["cmd"]
-        timeout_ms = None
-        if not payload.get("daemon", False): timeout_ms = payload.get("timeout", 30000)
-        try:
-            if timeout_ms:
-                proc = subprocess.run(
-                    cmd,
-                    shell=isinstance(cmd, str),
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout_ms / 1000.0,
-                )
-                result = {"stdout": proc.stdout, "stderr": proc.stderr, "exitCode": proc.returncode}
-                GLib.idle_add(self.resolve_js_promise, call_id, None, result)
-            else:
-                try: 
-                    proc = subprocess.Popen(
-                        cmd,
-                        shell=isinstance(cmd, str),
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        stdin=subprocess.DEVNULL,
-                        start_new_session=True
-                    )
-                    path = self.ensure_storage_exists()
-                    with open(path, 'r') as f:
-                        data = json.load(f)
-                    data["daemons"].append(proc.pid)
-                    with open(path, 'w') as f:
-                        json.dump(data, f)
-                    GLib.idle_add(self.resolve_js_promise, call_id, None, proc.pid)
-                except Exception as ew: 
-                    GLib.idle_add(self.resolve_js_promise, call_id, str(ew), None)
-        except subprocess.TimeoutExpired as e:
-            GLib.idle_add(self.resolve_js_promise, call_id, f"Execution thread has timed out after {timeout_ms}ms", None)
-        except Exception as e:
-            GLib.idle_add(self.resolve_js_promise, call_id, str(e), None)
-           
-    def ensure_storage_exists(self):
-        pth = os.path.join(os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache")), "hotoe")
-        if not os.path.exists(pth): os.makedirs(pth)
-        path = os.path.join(pth, "storage.json")
-        if not os.path.exists(path):     
-            with open(path, 'w') as f: json.dump({"daemons":[],"cache":{}}, f)
-        return path
-    
-    def resolve_path_shortcuts(self, path_str):
-        """Expands custom $Shortcuts and ~ into absolute system paths."""
-        if not path_str:
-            return path_str
-
-        shortcuts = {
-            "$DOWNLOADS": GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DOWNLOAD),
-            "$DOCUMENTS": GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DOCUMENTS),
-            "$DESKTOP": GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DESKTOP),
-            "$MUSIC": GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_MUSIC),
-            "$PICTURES": GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_PICTURES),
-            "$VIDEOS": GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_VIDEOS),
-            # XDG
-            "$CONFIG": GLib.get_user_config_dir(),
-            "$DATA": GLib.get_user_data_dir(),
-            "$CACHE": GLib.get_user_cache_dir(),
-            "$HOME": GLib.get_home_dir(),
-        }
-
-        for key, val in shortcuts.items():
-            if val and (path_str.startswith(key) or path_str.lower().startswith(key.lower())):
-                path_str = path_str.replace(key, val, 1)
-                break
-
-        # standard ~
-        return os.path.abspath(os.path.expanduser(path_str))
-
-    
-    # ===== fx API =====
-    
     #> JS to ENGINE <#
-    def on_webview_message(self, manager, result):
+    @Slot(str)
+    def post(self, message):
         try:
-            message_str = result.to_string()
-            data = json.loads(message_str)
-            
+            data = json.loads(message)
             if isinstance(data, dict) and "fxAPICall" in data:
-                self.API_handler(data["fxAPICall"])
-                return
-            
-            self.publish(data)
-            
-        except json.JSONDecodeError as e:
-            print(f"JSON decode error: {e}")
-            print(f"Raw message: {message_str if 'message_str' in locals() else 'N/A'}")
+                self.api(data["fxAPICall"])
+            else:
+                with self.pub_lock:
+                    self.pub_socket.send_string(json.dumps(data))
         except Exception as e:
             print(f"webview message error: {e}")
-    
-    def API_handler(self, data):  # idk if Switch case exists in python, but im too lazy to even AI this
-        if "SIRs" in data.keys():
-            regions = []
-            for l in data["SIRs"]:
-                try:
-                    x, y, w, h = l
-                    x0 = max(0, math.floor(x))
-                    y0 = max(0, math.floor(y))
-                    x1 = min(self.monitor_w, math.ceil(x + w))
-                    y1 = min(self.monitor_h, math.ceil(y + h))
-                except (TypeError, ValueError, OverflowError):
-                    continue
-                if x1 > x0 and y1 > y0:
-                    regions.append([x0, y0, x1 - x0, y1 - y0])
-            self.input_regions = regions
-            GLib.idle_add(self.update_input_region)
-            return
-        if "CLOSE" in data.keys():
-            self.close_application()
-        if "BROWSE" in data.keys():
-            Gio.AppInfo.launch_default_for_uri(data["BROWSE"], None)
-            return
-        if "STORE" in data.keys():
-            path = self.ensure_storage_exists()
-            with open(path, 'r') as f: 
-                cont = json.load(f)
-                cont["cache"][data["STORE"]["key"]] = data["STORE"]["data"]
-                with open(path, 'w') as f: json.dump(cont, f)
-            return
-            
-        # promised fxAPI calls
-        if "action" in data and "callId" in data:
-            action = data["action"]
-            call_id = data["callId"]
-            payload = data.get("payload", {})
 
-            if action == "readFile":
-                path = self.resolve_path_shortcuts(payload.get("filePath"))
-                threading.Thread(target=self._handle_read_file, args=(call_id, path), daemon=True).start()
-            elif action == "writeFile":
-                path = self.resolve_path_shortcuts(payload.get("filePath"))
-                content = payload.get("content", "")
-                is_b64 = payload.get("isBase64", False)
-                threading.Thread(target=self._handle_write_file, args=(call_id, path, content, is_b64), daemon=True).start()
-            elif action == "removeFile":
-                path = self.resolve_path_shortcuts(payload.get("filePath"))
-                threading.Thread(target=self._handle_remove_file, args=(call_id, path), daemon=True).start()
-            elif action == "scanDirectory":
-                path = self.resolve_path_shortcuts(payload.get("dirPath"))
-                threading.Thread(target=self._handle_scan_directory, args=(call_id, path), daemon=True).start()
-            elif action == "execute":
-                threading.Thread(
-                    target=self._exec_thread,
-                    args=(call_id, payload),
-                    daemon=True
-                ).start()
-            elif action == "killDaemon":
-                try: os.kill(payload["id"], signal.SIGTERM)
-                except ProcessLookupError: pass  
-                # to avoid spawning zombies
-                try: os.waitpid(payload["id"], 0)
-                except ChildProcessError: pass
-                path = self.ensure_storage_exists()
-                with open(path, 'r') as f: content = json.load(f)
-                if payload["id"] in content["daemons"]: content["daemons"].remove(payload["id"])
-                with open(path, 'w') as f: json.dump(content, f)
-                self.resolve_js_promise(call_id, None, "Job done")
-            elif action == "getDaemons":
-                path = self.ensure_storage_exists()
-                with open(path, 'r') as f: self.resolve_js_promise(call_id, None, json.load(f)["daemons"])
-            elif action == "getKeyValues":
-                path = self.ensure_storage_exists()
-                with open(path, 'r') as f: self.resolve_js_promise(call_id, None, list(json.load(f)["cache"].keys()))
-            elif action == "getValueFromCache":
-                path = self.ensure_storage_exists()
-                with open(path, 'r') as f: self.resolve_js_promise(call_id, None, json.load(f)["cache"].get(payload["key"]))
-            elif action == "deleteFromCache":
-                path = self.ensure_storage_exists()
-                with open(path, 'r') as f: data = json.load(f)
-                data["cache"].pop(payload["key"], None) 
-                with open(path, 'w') as f: json.dump(data, f)
-                self.resolve_js_promise(call_id, None, True)
-                        
-            
+    def api(self, data):
+        if "SIRs" in data:
+            self.set_regions(data["SIRs"])
+        elif "CLOSE" in data:
+            QGuiApplication.quit()
+        elif "BROWSE" in data:
+            QDesktopServices.openUrl(QUrl(data["BROWSE"]))
+        elif "STORE" in data:
+            item = data["STORE"]
+            with self.storage_lock:
+                store = self.load_storage()
+                store["cache"][item["key"]] = item.get("data")
+                self.save_storage(store)
+        elif "action" in data and "callId" in data:
+            args = (data["action"], data["callId"], data.get("payload") or {})
+            threading.Thread(target=self.run_action, args=args, daemon=True).start()
+
+    def set_regions(self, rects):
+        if self.window is None:
+            return
+        region = QRegion()
+        for rect in rects:
+            try:
+                x, y, w, h = rect
+                x0, y0 = max(0, math.floor(x)), max(0, math.floor(y))
+                x1 = min(self.window.width(), math.ceil(x + w))
+                y1 = min(self.window.height(), math.ceil(y + h))
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if x1 > x0 and y1 > y0:
+                region += QRegion(x0, y0, x1 - x0, y1 - y0)
+        self.window.setMask(NOTHING if region.isEmpty() else region)
+        self.window.update()
+
+    def run_action(self, action, call_id, payload):
+        try:
+            handler = getattr(self, f"fx_{action}", None)
+            if handler is None:
+                raise ValueError(f"action '{action}' is not supported by this engine")
+            self.resolve(call_id, result=handler(payload))
+        except subprocess.TimeoutExpired as e:
+            self.resolve(call_id, error=f"Execution thread has timed out after {int(e.timeout * 1000)}ms")
+        except Exception as e:
+            self.resolve(call_id, error=str(e) or type(e).__name__)
+
+    def fx_readFile(self, p):
+        path = resolve_path(p.get("filePath"))
+        if not path or not os.path.exists(path):
+            raise FileNotFoundError(f"File not found: {path}")
+        mime, _ = mimetypes.guess_type(path)
+        if mime and (mime.startswith("text/") or mime in ("application/json", "application/javascript")):
+            with open(path, "r", encoding="utf-8") as f:
+                return {"type": "text", "mime": mime, "content": f.read()}
+        with open(path, "rb") as f:
+            encoded = base64.b64encode(f.read()).decode("ascii")
+        mime = mime or "application/octet-stream"
+        return {"type": "binary", "mime": mime, "encoded": encoded,
+                "content": f"data:{mime};base64,{encoded}"}
+
+    def fx_writeFile(self, p):
+        path = resolve_path(p.get("filePath"))
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        content = p.get("content", "")
+        if p.get("isBase64"):
+            with open(path, "wb") as f:
+                f.write(base64.b64decode(content))
+        else:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(content)
+        return {"success": True, "path": path}
+
+    def fx_removeFile(self, p):
+        path = resolve_path(p.get("filePath"))
+        if not path or not os.path.exists(path):
+            raise FileNotFoundError("File does not exist")
+        os.remove(path)
+        return {"success": True}
+
+    def fx_scanDirectory(self, p):
+        path = resolve_path(p.get("dirPath"))
+        if not path or not os.path.isdir(path):
+            raise NotADirectoryError(f"Directory not found: {path}")
+        with os.scandir(path) as entries:
+            items = [{"name": e.name, "path": e.path, "isDir": e.is_dir(),
+                      "size": e.stat().st_size if e.is_file() else 0} for e in entries]
+        return {"directory": path, "items": items}
+
+    def fx_execute(self, p):
+        cmd = p["cmd"]
+        if p.get("daemon"):
+            proc = subprocess.Popen(cmd, shell=isinstance(cmd, str), stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                    start_new_session=True)
+            with self.storage_lock:
+                store = self.load_storage()
+                store["daemons"].append(proc.pid)
+                self.save_storage(store)
+            return proc.pid
+        timeout = p.get("timeout", 30000)
+        proc = subprocess.run(cmd, shell=isinstance(cmd, str), capture_output=True, text=True,
+                              timeout=timeout / 1000 if timeout else None)
+        return {"stdout": proc.stdout, "stderr": proc.stderr, "exitCode": proc.returncode}
+
+    def fx_killDaemon(self, p):
+        pid = int(p["id"])
+        if pid <= 1:
+            raise ValueError("bad pid")
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        try:
+            os.waitpid(pid, 0)
+        except ChildProcessError:
+            pass
+        with self.storage_lock:
+            store = self.load_storage()
+            if pid in store["daemons"]:
+                store["daemons"].remove(pid)
+                self.save_storage(store)
+        return "Job done"
+
+    def fx_getDaemons(self, p):
+        with self.storage_lock:
+            return self.load_storage()["daemons"]
+
+    def fx_getKeyValues(self, p):
+        with self.storage_lock:
+            return list(self.load_storage()["cache"])
+
+    def fx_getValueFromCache(self, p):
+        with self.storage_lock:
+            return self.load_storage()["cache"].get(p["key"])
+
+    def fx_deleteFromCache(self, p):
+        with self.storage_lock:
+            store = self.load_storage()
+            store["cache"].pop(p["key"], None)
+            self.save_storage(store)
+        return True
+
+    # ===== storage =====
+    def storage_path(self):
+        base = os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache"))
+        return os.path.join(base, "hotoe", "storage.json")
+
+    def load_storage(self):
+        try:
+            with open(self.storage_path()) as f:
+                return json.load(f)
+        except FileNotFoundError:
+            return {"daemons": [], "cache": {}}
+
+    def save_storage(self, store):
+        path = self.storage_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            json.dump(store, f)
+
     #> ENGINE to JS <#
-    def call_event_js(self, event_name, detail):
-        js = f"window.dispatchEvent(new CustomEvent('{event_name}', {{ detail: {json.dumps(detail)} }}));"
-        self.ewa_main.evaluate_javascript(js, -1, None, None, None, None, None)
-        
-    def update_regions_using_html(self): 
-        self.ewa_main.evaluate_javascript("SIRs()", -1, None, None, None, None, None)
-        
-    def resolve_js_promise(self, call_id, error=None, result=None):
-        err_json = json.dumps(error) if error else "null"
-        res_json = json.dumps(result) if result is not None else "null"
-        js = f"fx._resolvePromise({json.dumps(call_id)}, {err_json}, {res_json});"
-        GLib.idle_add(lambda: self.ewa_main.evaluate_javascript(js, -1, None, None, None, None, None))
+    def call_event_js(self, name, detail):
+        self.script.emit(f"window.dispatchEvent(new CustomEvent({json.dumps(name)}, "
+                         f"{{ detail: {json.dumps(detail)} }}));")
+
+    def resolve(self, call_id, error=None, result=None):
+        self.script.emit(f"fx._resolvePromise({json.dumps(call_id)}, "
+                         f"{json.dumps(error)}, {json.dumps(result)});")
+
+    @Slot()
+    def pageLoaded(self):
+        self.script.emit("if (typeof SIRs === 'function') SIRs();")
+
+    @Slot(bool)
+    def hover(self, inside):
+        self.call_event_js("focusEvent", "true" if inside else "false")
 
 
-if __name__ == '__main__':
-    app = HotoeEngine()
-    sys.exit(app.run(sys.argv))
+def resolve_path(path):
+    if not path:
+        return path
+    loc = QStandardPaths.StandardLocation
+    shortcuts = {
+        "$DOWNLOADS": loc.DownloadLocation, "$DOCUMENTS": loc.DocumentsLocation,
+        "$DESKTOP": loc.DesktopLocation, "$MUSIC": loc.MusicLocation,
+        "$PICTURES": loc.PicturesLocation, "$VIDEOS": loc.MoviesLocation,
+        "$CONFIG": loc.GenericConfigLocation, "$DATA": loc.GenericDataLocation,
+        "$CACHE": loc.GenericCacheLocation, "$HOME": loc.HomeLocation,
+    }
+    for key, location in shortcuts.items():
+        if path.upper().startswith(key):
+            path = QStandardPaths.writableLocation(location) + path[len(key):]
+            break
+    return os.path.abspath(os.path.expanduser(path))
+
+
+def register(app_id):
+    base = os.environ.get("XDG_RUNTIME_DIR") or os.path.expanduser("~/.cache")
+    folder = os.path.join(base, "hotoe", "apps")
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, f"{os.getpid()}.json")
+    handle = open(path + ".tmp", "w")
+    fcntl.flock(handle, fcntl.LOCK_EX)
+    json.dump({"id": app_id, "pid": os.getpid(), "dir": os.getcwd()}, handle)
+    handle.flush()
+    os.replace(path + ".tmp", path)
+    return path, handle
+
+
+def quit_on_signals(app):
+    reader, writer = socket.socketpair()
+    reader.setblocking(False)
+    writer.setblocking(False)
+    signal.set_wakeup_fd(writer.fileno())
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, lambda *_: app.quit())
+    notifier = QSocketNotifier(reader.fileno(), QSocketNotifier.Type.Read, app)
+    notifier.activated.connect(lambda *_: reader.recv(64))
+    return reader, writer
+
+
+def main():
+    with open("manifest.json") as f:
+        manifest = json.load(f)
+    app_id = manifest.get("id", "com.github.random-app")
+    if manifest.get("debug"):
+        os.environ.setdefault("QTWEBENGINE_REMOTE_DEBUGGING", "127.0.0.1:9222")
+        os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS",
+                              "--remote-allow-origins=http://127.0.0.1:9222")
+        print("devtools: open http://127.0.0.1:9222 in Chromium")
+
+    QtWebEngineQuick.initialize()
+    app = QGuiApplication(sys.argv)
+    app.setApplicationName(app_id)
+    sockets = quit_on_signals(app)
+
+    bridge = Engine()
+    bridge.setup_message_bus()
+    qml = QQmlApplicationEngine()
+    ctx = qml.rootContext()
+    ctx.setContextProperty("bridge", bridge)
+    ctx.setContextProperty("appId", app_id)
+    ctx.setContextProperty("shimSource", shim_source())
+    ctx.setContextProperty("pageUrl", QUrl.fromLocalFile(os.path.abspath("execute/hotoe-execute.html")))
+    qml.load(QUrl.fromLocalFile(str(HERE / "main.qml")))
+    if not qml.rootObjects():
+        sys.exit("QML failed to load, see errors above")
+
+    bridge.window = qml.rootObjects()[0]
+    bridge.window.setMask(NOTHING)
+    entry, lock = register(app_id)
+    try:
+        code = app.exec()
+    finally:
+        os.remove(entry)
+        lock.close()
+    del qml
+    sys.exit(code)
+
+
+if __name__ == "__main__":
+    main()
