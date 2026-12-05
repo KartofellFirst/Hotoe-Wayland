@@ -30,9 +30,6 @@ function openExternal(URI) { // openExternal()
 function exec(cmd, {timeout = 30000, daemon=false} = {}) { // exec() + optional .then/.catch
     return fx._callWithPromise("execute", { cmd: cmd, timeout: timeout, daemon: daemon });
 }
-function hotkey(accelerator, eventName) { // hotkey() + optional .then/.catch
-    return fx._callWithPromise("registerHotkey", { accelerator: accelerator, eventName: eventName });
-}
 function kill(id) { // kill(pid/id) + optional .then/.catch
     return fx._callWithPromise("killDaemon", { id: id });
 }
