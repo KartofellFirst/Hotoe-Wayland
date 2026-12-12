@@ -9,10 +9,11 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 import zmq
-from PySide6.QtCore import QFile, QIODevice, QObject, QSocketNotifier, QStandardPaths, QUrl, Signal, Slot
+from PySide6.QtCore import QFile, QIODevice, QObject, QSocketNotifier, QStandardPaths, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import QDesktopServices, QGuiApplication, QRegion
 from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtQuick import QQuickWindow
@@ -52,16 +53,114 @@ def shim_source():
 
 class Engine(QObject):
     script = Signal(str)
+    control = Signal(object)
 
     def __init__(self):
         super().__init__()
         self.window = None
         self.pub_lock = threading.Lock()
         self.storage_lock = threading.RLock()
+        self.frames = {} # id -> {"app_id", "model", "dir", "rects"}, in z-order
+        self.next_frame = 1
+        self.active = None
+        self.registry = None
+        self.control.connect(self.on_control)
+
+    # ===== frames =====
+    def add_frame(self, folder):
+        folder = os.path.abspath(folder)
+        page = os.path.join(folder, "execute", "hotoe-execute.html")
+        if not os.path.isfile(page):
+            raise FileNotFoundError(f"not a built app: {folder}")
+        manifest = read_manifest(folder)
+        frame = self.next_frame
+        self.next_frame += 1
+        self.frames[frame] = {"app_id": manifest.get("id", "com.github.random-app"), "model": manifest.get("model", "independent"), "dir": folder, "rects": []}
+        url = QUrl.fromLocalFile(page).toString()
+        self.script.emit(f"hotoe.add({frame}, {json.dumps(url)});")
+        self.publish_registry()
+        return frame
+
+    def close_frame(self, frame):
+        info = self.frames.get(frame)
+        if info is None:
+            return
+        if info["model"] != "lightweight":
+            QGuiApplication.quit()
+            return
+        del self.frames[frame]
+        if self.active == frame:
+            self.active = None
+        self.script.emit(f"hotoe.remove({frame});")
+        self.apply_mask()
+        self.publish_registry()
+        if not self.frames:
+            QGuiApplication.quit()
+
+    def publish_registry(self):
+        if self.registry is None:
+            return
+        handle, info = self.registry
+        info["frames"] = [{"frame": k, "id": v["app_id"], "model": v["model"], "dir": v["dir"]} for k, v in self.frames.items()]
+        handle.seek(0)
+        handle.truncate()
+        json.dump(info, handle)
+        handle.flush()
+
+    def setup_control(self, path): # CLI
+        sock = self.context.socket(zmq.REP)
+        sock.bind(f"ipc://{path}")
+        threading.Thread(target=self._control_loop, args=(sock,), daemon=True).start()
+
+    def _control_loop(self, sock):
+        while True:
+            try:
+                request = {"data": sock.recv_json(), "done": threading.Event(), "reply": None}
+            except ValueError:
+                sock.send_json({"ok": False, "error": "bad request"})
+                continue
+            self.control.emit(request)  # handled on the Qt main thread
+            request["done"].wait(5)
+            sock.send_json(request["reply"] or {"ok": False, "error": "engine is busy"})
+
+    @Slot(object)
+    def on_control(self, request):
+        try:
+            data = request["data"]
+            if data["cmd"] == "open":
+                request["reply"] = {"ok": True, "frame": self.add_frame(data["dir"])}
+            elif data["cmd"] == "close":
+                targets = [k for k, v in self.frames.items() if v["app_id"] == data["id"]]
+                request["reply"] = {"ok": bool(targets), "closed": len(targets)}
+                QTimer.singleShot(100, lambda: [self.close_frame(k) for k in targets])
+            else:
+                request["reply"] = {"ok": False, "error": "unknown command"}
+        except Exception as e:
+            request["reply"] = {"ok": False, "error": str(e)}
+        finally:
+            request["done"].set()
+
+    @Slot(float, float)
+    def pointer(self, x, y):
+        target = None
+        for frame, info in reversed(list(self.frames.items())):
+            if any(rx <= x < rx + w and ry <= y < ry + h for rx, ry, w, h in info["rects"]):
+                target = frame
+                break
+        self.activate(target)
+
+    def activate(self, frame):
+        if frame == self.active:
+            return
+        previous, self.active = self.active, frame
+        self.script.emit(f"hotoe.activate({json.dumps(frame)});")
+        if previous in self.frames:
+            self.call_event_js("focusEvent", "false", previous)
+        if frame is not None:
+            self.call_event_js("focusEvent", "true", frame)
 
     # ===== fx API =====
 
-    #> bus setup <#
     def setup_message_bus(self):
         self.context = ctx = zmq.Context()
         self.pub_socket = ctx.socket(zmq.PUB)
@@ -99,20 +198,25 @@ class Engine(QObject):
     @Slot(str)
     def post(self, message):
         try:
-            data = json.loads(message)
+            envelope = json.loads(message)
+            frame, raw = envelope["frame"], envelope["msg"]
+            if frame not in self.frames:
+                return
+            data = json.loads(raw)
             if isinstance(data, dict) and "fxAPICall" in data:
-                self.api(data["fxAPICall"])
+                self.api(frame, data["fxAPICall"])
             else:
                 with self.pub_lock:
                     self.pub_socket.send_string(json.dumps(data))
         except Exception as e:
             print(f"webview message error: {e}")
 
-    def api(self, data):
+    def api(self, frame, data):
+        base = self.frames[frame]["dir"]
         if "SIRs" in data:
-            self.set_regions(data["SIRs"])
+            self.set_regions(frame, data["SIRs"])
         elif "CLOSE" in data:
-            QGuiApplication.quit()
+            self.close_frame(frame)
         elif "BROWSE" in data:
             QDesktopServices.openUrl(QUrl(data["BROWSE"]))
         elif "STORE" in data:
@@ -122,13 +226,13 @@ class Engine(QObject):
                 store["cache"][item["key"]] = item.get("data")
                 self.save_storage(store)
         elif "action" in data and "callId" in data:
-            args = (data["action"], data["callId"], data.get("payload") or {})
+            args = (frame, base, data["action"], data["callId"], data.get("payload") or {})
             threading.Thread(target=self.run_action, args=args, daemon=True).start()
 
-    def set_regions(self, rects):
+    def set_regions(self, frame, rects):
         if self.window is None:
             return
-        region = QRegion()
+        clean = []
         for rect in rects:
             try:
                 x, y, w, h = rect
@@ -138,20 +242,33 @@ class Engine(QObject):
             except (TypeError, ValueError, OverflowError):
                 continue
             if x1 > x0 and y1 > y0:
-                region += QRegion(x0, y0, x1 - x0, y1 - y0)
+                clean.append((x0, y0, x1 - x0, y1 - y0))
+        self.frames[frame]["rects"] = clean
+        self.apply_mask()
+
+    def apply_mask(self):
+        region = QRegion()
+        for info in self.frames.values():
+            for rect in info["rects"]:
+                region += QRegion(*rect)
         self.window.setMask(NOTHING if region.isEmpty() else region)
         self.window.update()
 
-    def run_action(self, action, call_id, payload):
+    def run_action(self, frame, base, action, call_id, payload):
         try:
             handler = getattr(self, f"fx_{action}", None)
             if handler is None:
                 raise ValueError(f"action '{action}' is not supported by this engine")
-            self.resolve(call_id, result=handler(payload))
+            # relative paths and commands belong to the calling app's folder
+            for key in ("filePath", "dirPath"):
+                if payload.get(key):
+                    payload[key] = resolve_path(payload[key], base)
+            payload["cwd"] = base
+            self.resolve(frame, call_id, result=handler(payload))
         except subprocess.TimeoutExpired as e:
-            self.resolve(call_id, error=f"Execution thread has timed out after {int(e.timeout * 1000)}ms")
+            self.resolve(frame, call_id, error=f"Execution thread has timed out after {int(e.timeout * 1000)}ms")
         except Exception as e:
-            self.resolve(call_id, error=str(e) or type(e).__name__)
+            self.resolve(frame, call_id, error=str(e) or type(e).__name__)
 
     def fx_readFile(self, p):
         path = resolve_path(p.get("filePath"))
@@ -200,7 +317,7 @@ class Engine(QObject):
         if p.get("daemon"):
             proc = subprocess.Popen(cmd, shell=isinstance(cmd, str), stdin=subprocess.DEVNULL,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                    start_new_session=True)
+                                    start_new_session=True, cwd=p.get("cwd"))
             with self.storage_lock:
                 store = self.load_storage()
                 store["daemons"].append(proc.pid)
@@ -208,7 +325,7 @@ class Engine(QObject):
             return proc.pid
         timeout = p.get("timeout", 30000)
         proc = subprocess.run(cmd, shell=isinstance(cmd, str), capture_output=True, text=True,
-                              timeout=timeout / 1000 if timeout else None)
+                              timeout=timeout / 1000 if timeout else None, cwd=p.get("cwd"))
         return {"stdout": proc.stdout, "stderr": proc.stderr, "exitCode": proc.returncode}
 
     def fx_killDaemon(self, p):
@@ -268,24 +385,32 @@ class Engine(QObject):
             json.dump(store, f)
 
     #> ENGINE to JS <#
-    def call_event_js(self, name, detail):
-        self.script.emit(f"window.dispatchEvent(new CustomEvent({json.dumps(name)}, "
-                         f"{{ detail: {json.dumps(detail)} }}));")
+    def send_js(self, frame, packet):
+        self.script.emit(f"hotoe.send({json.dumps(frame)}, {json.dumps(packet)});")
 
-    def resolve(self, call_id, error=None, result=None):
-        self.script.emit(f"fx._resolvePromise({json.dumps(call_id)}, "
-                         f"{json.dumps(error)}, {json.dumps(result)});")
+    def call_event_js(self, name, detail, frame=None):
+        self.send_js(frame, {"event": name, "detail": detail})
+
+    def resolve(self, frame, call_id, error=None, result=None):
+        self.send_js(frame, {"resolve": call_id, "error": error, "result": result})
 
     @Slot()
     def pageLoaded(self):
-        self.script.emit("if (typeof SIRs === 'function') SIRs();")
+        if not self.frames:
+            self.add_frame(os.getcwd())
 
     @Slot(bool)
     def hover(self, inside):
-        self.call_event_js("focusEvent", "true" if inside else "false")
+        if not inside:
+            self.activate(None)
 
 
-def resolve_path(path):
+def read_manifest(folder):
+    with open(os.path.join(folder, "manifest.json")) as f:
+        return json.load(f)
+
+
+def resolve_path(path, base=None):
     if not path:
         return path
     loc = QStandardPaths.StandardLocation
@@ -300,7 +425,7 @@ def resolve_path(path):
         if path.upper().startswith(key):
             path = QStandardPaths.writableLocation(location) + path[len(key):]
             break
-    return os.path.abspath(os.path.expanduser(path))
+    return os.path.abspath(os.path.join(base or os.getcwd(), os.path.expanduser(path)))
 
 
 def register(app_id):
@@ -308,12 +433,14 @@ def register(app_id):
     folder = os.path.join(base, "hotoe", "apps")
     os.makedirs(folder, exist_ok=True)
     path = os.path.join(folder, f"{os.getpid()}.json")
+    ctl = os.path.join(base, "hotoe", f"{os.getpid()}.ipc")
+    info = {"id": app_id, "pid": os.getpid(), "dir": os.getcwd(), "ctl": ctl, "started": time.time(), "frames": []}
     handle = open(path + ".tmp", "w")
     fcntl.flock(handle, fcntl.LOCK_EX)
-    json.dump({"id": app_id, "pid": os.getpid(), "dir": os.getcwd()}, handle)
+    json.dump(info, handle)
     handle.flush()
     os.replace(path + ".tmp", path)
-    return path, handle
+    return path, handle, info
 
 
 def quit_on_signals(app):
@@ -334,8 +461,7 @@ def main():
     app_id = manifest.get("id", "com.github.random-app")
     if manifest.get("debug"):
         os.environ.setdefault("QTWEBENGINE_REMOTE_DEBUGGING", "127.0.0.1:9222")
-        os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS",
-                              "--remote-allow-origins=http://127.0.0.1:9222")
+        os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", "--remote-allow-origins=*")
         print("devtools: open http://127.0.0.1:9222 in Chromium")
 
     QtWebEngineQuick.initialize()
@@ -350,19 +476,23 @@ def main():
     ctx.setContextProperty("bridge", bridge)
     ctx.setContextProperty("appId", app_id)
     ctx.setContextProperty("shimSource", shim_source())
-    ctx.setContextProperty("pageUrl", QUrl.fromLocalFile(os.path.abspath("execute/hotoe-execute.html")))
+    ctx.setContextProperty("pageUrl", QUrl.fromLocalFile(str(HERE / "host.html")))
     qml.load(QUrl.fromLocalFile(str(HERE / "main.qml")))
     if not qml.rootObjects():
         sys.exit("QML failed to load, see errors above")
 
     bridge.window = qml.rootObjects()[0]
     bridge.window.setMask(NOTHING)
-    entry, lock = register(app_id)
+    entry, lock, info = register(app_id)
+    bridge.registry = (lock, info)
+    bridge.setup_control(info["ctl"])
     try:
         code = app.exec()
     finally:
         os.remove(entry)
         lock.close()
+        if os.path.exists(info["ctl"]):
+            os.remove(info["ctl"])
     del qml
     sys.exit(code)
 
