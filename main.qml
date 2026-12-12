@@ -13,8 +13,7 @@ Window {
 
     LayerShell.Window.scope: "waydland-island"
     LayerShell.Window.layer: LayerShell.Window.LayerOverlay
-    LayerShell.Window.anchors: LayerShell.Window.AnchorTop | LayerShell.Window.AnchorBottom
-                             | LayerShell.Window.AnchorLeft | LayerShell.Window.AnchorRight
+    LayerShell.Window.anchors: LayerShell.Window.AnchorTop | LayerShell.Window.AnchorBottom | LayerShell.Window.AnchorLeft | LayerShell.Window.AnchorRight
     LayerShell.Window.exclusionZone: -1
     LayerShell.Window.keyboardInteractivity: LayerShell.Window.KeyboardInteractivityOnDemand
 
@@ -61,6 +60,7 @@ Window {
         }
 
         HoverHandler {
+            onPointChanged: if (hovered) bridge.pointer(point.position.x, point.position.y)
             onHoveredChanged: {
                 root.LayerShell.Window.keyboardInteractivity = hovered
                     ? LayerShell.Window.KeyboardInteractivityOnDemand
