@@ -3,14 +3,14 @@ Error.prototype.toJSON = function () {
 };
 
 function push(data) { // pushes the string into local IPC
-    window.webkit.messageHandlers.busMessage.postMessage(JSON.stringify(data));
+    fx._post(JSON.stringify(data));
 }
 function SIRs({manual = null, density = 300} = {}) { // SIRs({ manual: [...], density: 300}), we dont implement a way to change TOL because claude says 0.4 is optimal for this task in any case
     SIRCollector.MAX_ROWS = density || 300; 
-    window.webkit.messageHandlers.busMessage.postMessage(JSON.stringify({fxAPICall: { SIRs: manual || SIRCollector.collect()}}));
+    fx._post(JSON.stringify({fxAPICall: { SIRs: manual || SIRCollector.collect()}}));
 }
 function CLOSE() { // CLOSE
-    window.webkit.messageHandlers.busMessage.postMessage(JSON.stringify({fxAPICall: {CLOSE: true}}));
+    fx._post(JSON.stringify({fxAPICall: {CLOSE: true}}));
 }
 function read(filePath) { // read(path).then(file => log(file.content))
     return fx._callWithPromise("readFile", { filePath: filePath });
@@ -25,7 +25,7 @@ function scan(dirPath) { // scan()
     return fx._callWithPromise("scanDirectory", { dirPath: dirPath });
 }
 function openExternal(URI) { // openExternal()
-    window.webkit.messageHandlers.busMessage.postMessage(JSON.stringify({fxAPICall: {BROWSE: URI}}))
+    fx._post(JSON.stringify({fxAPICall: {BROWSE: URI}}))
 }
 function exec(cmd, {timeout = 30000, daemon=false} = {}) { // exec() + optional .then/.catch
     return fx._callWithPromise("execute", { cmd: cmd, timeout: timeout, daemon: daemon });
@@ -37,7 +37,7 @@ function getDaemons() { // getDaemons().then
     return fx._callWithPromise("getDaemons");
 }
 function store(data, key) { // store(data, key) 
-    window.webkit.messageHandlers.busMessage.postMessage(JSON.stringify({fxAPICall: {STORE: {data, key}}})); // not sure if that shortening works in JS
+    fx._post(JSON.stringify({fxAPICall: {STORE: {data, key}}})); // not sure if that shortening works in JS
 }
 function toss(key) { // toss(key)
     return fx._callWithPromise("deleteFromCache", { key });
@@ -54,6 +54,9 @@ fx = {
     // system-reserved fields
     _promises: {},
     _callCounter: 0,
+    _post: function(message) { // every app lives in an iframe of the engine's host page
+        window.parent.postMessage({ hotoeOut: message }, '*');
+    },
     _callWithPromise: function(action, payload = {}) {
         return new Promise((resolve, reject) => {
             const callId = "call_" + (++this._callCounter) + "_" + Date.now();
@@ -66,7 +69,7 @@ fx = {
                     payload: payload
                 }
             };
-            window.webkit.messageHandlers.busMessage.postMessage(JSON.stringify(message));
+            fx._post(JSON.stringify(message));
         });
     },
     _resolvePromise: function(callId, error, result) {
@@ -410,6 +413,16 @@ class SIRCollector {
         return rects.map(r => [r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0]);
     }
 }
+
+// messages from the host page
+window.addEventListener('message', event => {
+    if (event.source !== window.parent) return;
+    const packet = event.data && event.data.hotoe;
+    if (!packet) return;
+    if (packet.resolve) fx._resolvePromise(packet.resolve, packet.error, packet.result);
+    else window.dispatchEvent(new CustomEvent(packet.event, { detail: packet.detail }));
+});
+window.addEventListener('load', () => SIRs());
 
 SIRCollector.SELECTOR = '.hotoe-input-region-regulator-box, [sir]'; // have to keep the old way alive
 SIRCollector.TOL = 0.4; SIRCollector.MAX_ROWS = 300; 
